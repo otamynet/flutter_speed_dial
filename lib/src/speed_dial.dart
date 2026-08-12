@@ -236,6 +236,18 @@ class _SpeedDialState extends State<SpeedDial>
   final LayerLink _layerLink = LayerLink();
   final dialKey = GlobalKey<State<StatefulWidget>>();
 
+  /// Whether each entry is currently inserted in an [Overlay].
+  ///
+  /// [OverlayEntry.mounted] cannot answer this. `mounted` reports whether the
+  /// entry's *widget* is currently built, while [OverlayEntry.remove]
+  /// dereferences the overlay the entry was inserted into. `remove()` clears
+  /// that overlay reference but leaves the widget mounted until the overlay
+  /// rebuilds, so during that window `mounted` is still true and a second
+  /// `remove()` throws "Null check operator used on a null value" — in release
+  /// builds, where the framework's `assert(_overlay != null)` is stripped.
+  bool _overlayEntryInserted = false;
+  bool _backgroundOverlayInserted = false;
+
   @override
   void initState() {
     super.initState();
@@ -246,16 +258,40 @@ class _SpeedDialState extends State<SpeedDial>
     _checkChildren();
   }
 
+  /// Removes both overlay entries from their [Overlay] if they are still
+  /// inserted, then disposes them.
+  ///
+  /// Idempotent by design, because the close animation's completion callback
+  /// and [dispose] race each other: closing the dial and leaving the screen in
+  /// the same frame runs both, and whichever loses must be a no-op rather than
+  /// a second `remove()`.
+  ///
+  /// Disposing here also fixes a leak: the previous close path removed the
+  /// entries without disposing them and without clearing the fields, so every
+  /// open/close cycle overwrote — and leaked — an undisposed [OverlayEntry].
+  ///
+  /// Calling [OverlayEntry.dispose] while the entry is still mounted is
+  /// supported; the framework defers releasing the entry's notifier until it
+  /// unmounts. Only `remove()` is unsafe to repeat.
+  void _removeAndDisposeOverlays() {
+    if (_overlayEntryInserted) {
+      _overlayEntryInserted = false;
+      overlayEntry?.remove();
+    }
+    overlayEntry?.dispose();
+    overlayEntry = null;
+
+    if (_backgroundOverlayInserted) {
+      _backgroundOverlayInserted = false;
+      backgroundOverlay?.remove();
+    }
+    backgroundOverlay?.dispose();
+    backgroundOverlay = null;
+  }
+
   @override
   void dispose() {
-    if (overlayEntry != null) {
-      if (overlayEntry!.mounted) overlayEntry!.remove();
-      overlayEntry!.dispose();
-    }
-    if (widget.renderOverlay && backgroundOverlay != null) {
-      if (backgroundOverlay!.mounted) backgroundOverlay!.remove();
-      backgroundOverlay!.dispose();
-    }
+    _removeAndDisposeOverlays();
     _controller.dispose();
     widget.openCloseDial?.removeListener(_onOpenCloseDial);
     super.dispose();
@@ -309,14 +345,7 @@ class _SpeedDialState extends State<SpeedDial>
 
   toggleOverlay() {
     if (_open) {
-      _controller.reverse().whenComplete(() {
-        overlayEntry?.remove();
-        if (widget.renderOverlay &&
-            backgroundOverlay != null &&
-            backgroundOverlay!.mounted) {
-          backgroundOverlay?.remove();
-        }
-      });
+      _controller.reverse().whenComplete(_removeAndDisposeOverlays);
     } else {
       if (_controller.isAnimating) {
         // overlayEntry?.remove();
@@ -357,8 +386,15 @@ class _SpeedDialState extends State<SpeedDial>
       if (!mounted) return;
 
       _controller.forward();
-      if (widget.renderOverlay) Overlay.of(context).insert(backgroundOverlay!);
+      // Each insert is paired with its own flag rather than one shared flag, so
+      // a `renderOverlay` change between open and close cannot desynchronize
+      // them.
+      if (widget.renderOverlay) {
+        Overlay.of(context).insert(backgroundOverlay!);
+        _backgroundOverlayInserted = true;
+      }
       Overlay.of(context).insert(overlayEntry!);
+      _overlayEntryInserted = true;
     }
 
     if (!mounted) return;
